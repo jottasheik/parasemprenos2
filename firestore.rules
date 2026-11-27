@@ -1,0 +1,210 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Profiles point to a single couple. An invite is readable by exact code until consumed.
+    // Couples own their subcollections. Capsule metadata and sealed content use separate documents.
+    function signedIn() { return request.auth != null; }
+    function uid() { return request.auth.uid; }
+    function profile(user) { return /databases/$(database)/documents/profiles/$(user); }
+    function couple(id) { return /databases/$(database)/documents/couples/$(id); }
+    function invite(code) { return /databases/$(database)/documents/invites/$(code); }
+    function proposal(id, key) { return /databases/$(database)/documents/couples/$(id)/proposals/$(key); }
+    function capsule(id, key) { return /databases/$(database)/documents/couples/$(id)/capsules/$(key); }
+    function child(id, table, key) { return /databases/$(database)/documents/couples/$(id)/$(table)/$(key); }
+    function member(data) { return signedIn() && (uid() == data.user_a || uid() == data.user_b); }
+    function ownCouple(id) { return signedIn() && get(profile(uid())).data.couple_id == id; }
+    function planning(data) { return data.status in ['noivado', 'casados']; }
+    function changed(fields) { return request.resource.data.diff(resource.data).affectedKeys().hasOnly(fields); }
+    function text(value, max) { return value is string && value.size() > 0 && value.size() <= max; }
+    function optionalText(value, max) { return value == null || (value is string && value.size() <= max); }
+    function date(value) { return value is string && value.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$'); }
+    function code(value) { return value is string && value.matches('^[A-Z2-9]{6}$'); }
+    function file(value) { return value == null || (value is string && value.matches('^[a-zA-Z0-9_-]{10,150}$')); }
+    function amount(value) { return value is number && value >= 0 && value <= 9999999999; }
+    function nextPhase(status) { return status == 'inicio' ? 'namoro' : 'noivado'; }
+
+    match /profiles/{user} {
+      allow get: if signedIn() && uid() == user;
+      allow create: if signedIn() && uid() == user
+        && request.resource.data.keys().hasOnly(['full_name','couple_id'])
+        && text(request.resource.data.full_name, 100) && request.resource.data.couple_id == null;
+      allow update: if signedIn() && uid() == user && resource.data.couple_id == null
+        && ((changed(['full_name']) && text(request.resource.data.full_name, 100))
+          || (changed(['couple_id']) && text(request.resource.data.couple_id, 80)
+            && member(getAfter(couple(request.resource.data.couple_id)).data)));
+    }
+
+    match /invites/{key} {
+      allow get: if signedIn() && code(key) && (resource == null || resource.data.used_by == null);
+      allow create: if signedIn() && code(key) && request.resource.data.keys().hasOnly(['couple_id','used_by'])
+        && request.resource.data.used_by == null
+        && getAfter(couple(request.resource.data.couple_id)).data.user_a == uid()
+        && getAfter(couple(request.resource.data.couple_id)).data.invite_code == key;
+      allow update: if signedIn() && resource.data.used_by == null && changed(['used_by'])
+        && request.resource.data.used_by == uid()
+        && getAfter(couple(resource.data.couple_id)).data.user_b == uid()
+        && getAfter(profile(uid())).data.couple_id == resource.data.couple_id;
+    }
+
+        function unlocked(meta, status) {
+          return (meta.unlock_type == 'date' && request.time >= meta.unlock_at)
+            || (meta.unlock_milestone == 'namoro' && status in ['namoro','noivado','casados'])
+            || (meta.unlock_milestone == 'noivado' && status in ['noivado','casados'])
+            || (meta.unlock_milestone == 'casados' && status == 'casados');
+        }
+    function initialCouple(id, d) {
+      return d.keys().hasOnly(['user_a','name_a','user_b','name_b','invite_code','status','created_at','dating_date',
+        'engagement_date','wedding_date','wedding_at','wedding_budget','user_a_confirmed_wedding','user_b_confirmed_wedding','pending'])
+        && d.user_a == uid() && d.name_a == get(profile(uid())).data.full_name && d.user_b == null && d.name_b == null
+        && code(d.invite_code) && d.status == 'inicio' && text(d.created_at, 32)
+        && d.dating_date == null && d.engagement_date == null && d.wedding_date == null && d.wedding_at == null
+        && d.wedding_budget == 0 && d.user_a_confirmed_wedding == false && d.user_b_confirmed_wedding == false && d.pending == null
+        && !exists(invite(d.invite_code)) && getAfter(invite(d.invite_code)).data.couple_id == id
+        && get(profile(uid())).data.couple_id == null && getAfter(profile(uid())).data.couple_id == id;
+    }
+    function join(id, before, after) {
+      return before.user_b == null && uid() != before.user_a && after.user_b == uid()
+        && changed(['user_b','name_b']) && after.name_b == get(profile(uid())).data.full_name
+        && get(profile(uid())).data.couple_id == null && getAfter(profile(uid())).data.couple_id == id
+        && get(invite(before.invite_code)).data.used_by == null
+        && getAfter(invite(before.invite_code)).data.used_by == uid();
+    }
+    function sending(id, before, after) {
+      return before.pending == null && text(after.pending, 80) && changed(['pending'])
+        && before.user_b != null && before.status in ['inicio','namoro']
+        && !exists(proposal(id,after.pending)) && getAfter(proposal(id,after.pending)).data.sender_id == uid();
+    }
+    function answering(id, before, after) {
+      let p = get(proposal(id, before.pending)).data;
+      let answer = getAfter(proposal(id, before.pending)).data;
+      return p.status == 'pending' && p.sender_id != uid() && after.pending == null
+        && ((answer.status == 'declined' && changed(['pending']))
+          || (answer.status == 'accepted' && after.status == p.target_status && after.status == nextPhase(before.status)
+            && ((after.status == 'namoro' && date(after.dating_date) && changed(['pending','status','dating_date']))
+              || (after.status == 'noivado' && date(after.engagement_date) && changed(['pending','status','engagement_date'])))));
+    }
+    function weddingSettings(before, after) {
+      return planning(before) && amount(after.wedding_budget)
+        && changed(['wedding_budget','wedding_date','wedding_at','user_a_confirmed_wedding','user_b_confirmed_wedding'])
+        && ((after.wedding_date == before.wedding_date && after.wedding_at == before.wedding_at
+            && after.user_a_confirmed_wedding == before.user_a_confirmed_wedding
+            && after.user_b_confirmed_wedding == before.user_b_confirmed_wedding)
+          || (before.status == 'noivado' && after.user_a_confirmed_wedding == false && after.user_b_confirmed_wedding == false
+            && ((after.wedding_date == null && after.wedding_at == null)
+              || (date(after.wedding_date) && after.wedding_at is timestamp))));
+    }
+    function weddingConfirmation(before, after) {
+      return before.status == 'noivado' && before.wedding_date != null && before.wedding_at is timestamp
+        && request.time >= before.wedding_at
+        && changed(['status','user_a_confirmed_wedding','user_b_confirmed_wedding'])
+        && after.user_a_confirmed_wedding == (before.user_a_confirmed_wedding || uid() == before.user_a)
+        && after.user_b_confirmed_wedding == (before.user_b_confirmed_wedding || uid() == before.user_b)
+        && after.status == (after.user_a_confirmed_wedding && after.user_b_confirmed_wedding ? 'casados' : 'noivado');
+    }
+    match /couples/{id} {
+      allow get: if ownCouple(id);
+      allow create: if signedIn() && initialCouple(id, request.resource.data);
+      allow update: if signedIn() && (join(id,resource.data,request.resource.data)
+        || (member(resource.data) && (
+          sending(id,resource.data,request.resource.data)
+          || (resource.data.pending != null && request.resource.data.pending == null && answering(id,resource.data,request.resource.data))
+          || weddingSettings(resource.data,request.resource.data)
+          || weddingConfirmation(resource.data,request.resource.data))));
+      match /proposals/{key} {
+        allow read: if ownCouple(id);
+        allow create: if ownCouple(id) && getAfter(couple(id)).data.pending == key
+          && request.resource.data.keys().hasOnly(['sender_id','target_status','status','message','audio_url','response_message','created_at'])
+          && request.resource.data.sender_id == uid() && request.resource.data.status == 'pending'
+          && request.resource.data.target_status == nextPhase(get(couple(id)).data.status)
+          && text(request.resource.data.message,10000) && file(request.resource.data.audio_url)
+          && request.resource.data.response_message == null && text(request.resource.data.created_at,32);
+        allow update: if ownCouple(id) && get(couple(id)).data.pending == key && getAfter(couple(id)).data.pending == null
+          && resource.data.sender_id != uid() && resource.data.status == 'pending' && changed(['status','response_message'])
+          && ((request.resource.data.status == 'declined' && optionalText(request.resource.data.response_message,10000))
+            || (request.resource.data.status == 'accepted' && request.resource.data.response_message == null));
+      }
+
+      match /capsules/{key} {
+        allow read: if ownCouple(id);
+        allow create: if ownCouple(id) && request.resource.data.keys().hasOnly(['author_id','created_at','unlock_type','unlock_date','unlock_at','unlock_milestone'])
+          && request.resource.data.author_id == uid() && text(request.resource.data.created_at,32)
+          && existsAfter(child(id,'capsule_letters',key))
+          && ((request.resource.data.unlock_type == 'date' && date(request.resource.data.unlock_date)
+            && request.resource.data.unlock_at is timestamp && request.resource.data.unlock_milestone == null)
+            || (request.resource.data.unlock_type == 'milestone' && request.resource.data.unlock_date == null
+              && request.resource.data.unlock_at == null && request.resource.data.unlock_milestone in ['namoro','noivado','casados']));
+      }
+      match /capsule_letters/{key} {
+
+        allow get: if ownCouple(id) && unlocked(get(capsule(id,key)).data,get(couple(id)).data.status);
+        allow create: if ownCouple(id) && !exists(capsule(id,key)) && getAfter(capsule(id,key)).data.author_id == uid()
+          && request.resource.data.keys().hasOnly(['title','content'])
+          && text(request.resource.data.title,200) && text(request.resource.data.content,30000);
+      }
+
+      match /{table}/{key} {
+        function memory() { return table in ['photos','bouquets','trips']; }
+        function planningTable() {
+          return table in ['wedding_vendors','wedding_installments','guest_households','wedding_guests','wedding_tasks','wedding_inspirations'];
+        }
+        function memoryData(d) {
+          return d.include_in_pdf is bool && d.phase_created in ['inicio','namoro','noivado','casados'] && text(d.created_at,32)
+            && ((table == 'photos' && d.keys().hasOnly(['author_id','image_url','caption','taken_at','location','include_in_pdf','phase_created','created_at'])
+              && d.author_id is string && d.image_url != null && file(d.image_url) && optionalText(d.caption,2000) && optionalText(d.location,300))
+              || (table == 'bouquets' && d.keys().hasOnly(['author_id','bouquet_photo_url','note_photo_url','received_date','occasion','flowers_meaning','feelings','include_in_pdf','phase_created','created_at'])
+                && d.author_id is string && d.bouquet_photo_url != null && file(d.bouquet_photo_url) && file(d.note_photo_url) && date(d.received_date)
+                && optionalText(d.occasion,300) && optionalText(d.flowers_meaning,2000) && optionalText(d.feelings,10000))
+              || (table == 'trips' && d.keys().hasOnly(['destination','country_code','coords_x','coords_y','start_date','end_date','cover_photo_url','gallery','include_in_pdf','phase_created','created_at','story_user_a','story_user_b'])
+                && text(d.destination,300) && file(d.cover_photo_url) && d.gallery is list && d.gallery.size() <= 30
+                && optionalText(d.get('story_user_a',null),15000) && optionalText(d.get('story_user_b',null),15000)));
+        }
+        function validPlanning(d) {
+          return text(d.created_at,32) && (
+            (table == 'wedding_vendors' && d.keys().hasOnly(['name','category','total_price','pricing_model','included_items','contact_phone','notes','contract_pdf_url','kanban_stage','created_at'])
+              && text(d.name,300) && text(d.category,100) && amount(d.total_price) && d.pricing_model in ['fixed','per_guest']
+              && d.included_items is list && d.included_items.size() <= 100 && file(d.contract_pdf_url)
+              && d.kanban_stage in ['pesquisando','orcamento_solicitado','reuniao_marcada','proposta_recebida','contratado'])
+            || (table == 'wedding_installments' && d.keys().hasOnly(['description','category','vendor_id','amount','due_date','is_paid','created_at'])
+              && optionalText(d.get('category',null),100) && text(d.description,300) && amount(d.amount) && d.amount > 0 && date(d.due_date) && d.is_paid is bool
+              && (d.vendor_id == null || exists(child(id,'wedding_vendors',d.vendor_id))))
+            || (table == 'guest_households' && d.keys().hasOnly(['family_name','created_at']) && text(d.family_name,300))
+            || (table == 'wedding_guests' && d.keys().hasOnly(['full_name','household_id','group_tag','tier','dietary_restriction','rsvp_status','created_at'])
+              && text(d.full_name,300) && d.tier in ['adulto','crianca_meia','crianca_isenta']
+              && d.rsvp_status in ['pendente','confirmado','recusado'] && (d.household_id == null || exists(child(id,'guest_households',d.household_id))))
+            || (table == 'wedding_tasks' && d.keys().hasOnly(['title','category','assignee','due_date','is_completed','created_at'])
+              && text(d.title,300) && d.category in ['Civil','Religiosa','geral'] && d.assignee in ['noivo','noiva','ambos','assessoria']
+              && (d.due_date == null || date(d.due_date)) && d.is_completed is bool)
+            || (table == 'wedding_inspirations' && d.keys().hasOnly(['item_type','title','url_or_hex','moment_tag','created_at'])
+              && d.item_type in ['image','palette','song'] && text(d.title,300) && optionalText(d.url_or_hex,2000)));
+        }
+        function validInteraction(d) {
+          let target = d.target_type == 'photo' ? 'photos' : (d.target_type == 'bouquet' ? 'bouquets' : 'trips');
+          return d.keys().hasOnly(['user_id','target_type','target_id','interaction_type','content','created_at'])
+            && text(d.created_at,32) && d.user_id == uid() && d.target_type in ['photo','bouquet','trip','capsule']
+            && (d.target_type == 'capsule' ? unlocked(get(capsule(id,d.target_id)).data,get(couple(id)).data.status) : exists(child(id,target,d.target_id)))
+            && ((d.interaction_type == 'comment' && text(d.content,2000))
+              || (d.interaction_type == 'reaction'
+                && ((d.content == '❤️' && key == d.target_id + '_' + uid() + '_0')
+                  || (d.content == '🌻' && key == d.target_id + '_' + uid() + '_1')
+                  || (d.content == '😍' && key == d.target_id + '_' + uid() + '_2'))));
+        }
+        allow read: if ownCouple(id) && (memory() || table == 'memory_interactions' || (planningTable() && planning(get(couple(id)).data)));
+        allow create: if ownCouple(id) && (
+          (memory() && memoryData(request.resource.data) && request.resource.data.phase_created == get(couple(id)).data.status
+            && (table == 'trips' ? !request.resource.data.keys().hasAny(['story_user_a','story_user_b']) : request.resource.data.author_id == uid()))
+          || (table == 'memory_interactions' && validInteraction(request.resource.data))
+          || (planningTable() && (planning(get(couple(id)).data)
+            || (table == 'wedding_tasks' && planning(getAfter(couple(id)).data))) && validPlanning(request.resource.data)));
+        allow update: if ownCouple(id) && (
+          (memory() && memoryData(request.resource.data) && (changed(['include_in_pdf'])
+            || (table == 'trips' && ((get(couple(id)).data.user_a == uid() && changed(['story_user_a']))
+              || (get(couple(id)).data.user_b == uid() && changed(['story_user_b']))))))
+          || (planningTable() && planning(get(couple(id)).data) && validPlanning(request.resource.data)
+            && changed(['kanban_stage','is_paid','rsvp_status','assignee','due_date','is_completed'])));
+        allow delete: if ownCouple(id) && table == 'memory_interactions' && resource.data.interaction_type == 'reaction'
+          && resource.data.user_id == uid();
+      }
+    }
+  }
+}
+

@@ -1,0 +1,7 @@
+﻿PACOTE PLANO PARA GITHUB / VERCEL
+
+Este projeto foi preparado para upload de arquivos na raiz do GitHub, sem pastas. Envie os arquivos deste ZIP diretamente para a raiz do repositório e confirme que package.json, index.html, tsconfig.json, main.tsx, api.ts, drive.ts, firebase.ts, memories.tsx e wedding.tsx aparecem juntos na página principal do repositório.
+
+No Vercel, configure Build Command: npm run build e Output Directory: dist. O deploy deve iniciar depois do commit.
+
+Não envie .env.local. No Vercel, configure os valores VITE_* listados em .env.example. Este pacote já contém index.html, tsconfig.json, tailwind.config.cjs e memories.tsx ajustados para os arquivos planos. world.svg também fica na raiz e é incluído pelo bundle.
